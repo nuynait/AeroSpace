@@ -41,7 +41,7 @@ func runHeavyCompleteRefreshSession(
             if shouldLayoutWorkspaces && optimisticallyPreLayoutWorkspaces { try await layoutWorkspaces() }
 
             await refreshModel_nonCancellable()
-            try await refresh()
+            try await refresh(layoutWorkspaces: shouldLayoutWorkspaces)
             gcMonitors()
 
             updateTrayText()
@@ -74,6 +74,7 @@ func runLightSession<T>(
 
         await refreshModel_nonCancellable()
         let result = try await body()
+        if globalFocus.windowOrNil != focusBefore { try await garbageCollectFocusedWindowIfClosed() }
         await refreshModel_nonCancellable()
 
         let focusAfter = globalFocus.windowOrNil
@@ -116,11 +117,44 @@ func refreshModel_nonCancellable() async {
     }
 }
 
+/// Commands work with the model that might not know yet that the window is closed. Focusing such window activates its app,
+/// and some apps (e.g. Slack) respond to the activation by showing the closed window again
 @MainActor
-private func refresh() async throws {
+private func garbageCollectFocusedWindowIfClosed() async throws {
+    // All windows look closed when the screen is locked. See: closedWindowsCache
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == lockScreenAppBundleId { return }
+    while let window = globalFocus.windowOrNil as? MacWindow {
+        let isClosed = try await withDeadline(.milliseconds(100)) { try await window.macApp.isWindowClosed(window.windowId, .cancellable) }
+        // If the app is unresponsive then assume that the window is still open
+        guard case .res(true)? = isClosed else { return }
+        window.lifeStatus = .dead
+        window.garbageCollect(skipClosedWindowsCache: false)
+    }
+}
+
+@MainActor
+private func refresh(layoutWorkspaces shouldLayoutWorkspaces: Bool) async throws {
+    @MainActor func garbageCollectClosedWindows(_ isClosed: (MacWindow) -> Bool) async throws {
+        let closedWindows = MacWindow.allWindows.filter(isClosed)
+        if closedWindows.isEmpty { return }
+        for window in closedWindows {
+            window.lifeStatus = .dead
+            window.garbageCollect(skipClosedWindowsCache: false)
+        }
+        // Reuse the space right away. Other apps might be slow to respond
+        if shouldLayoutWorkspaces { try await layoutVisibleWorkspaces() }
+    }
+
     // Garbage collect terminated apps and windows before working with all windows
+    try await garbageCollectClosedWindows { $0.macApp.nsApp.isTerminated }
     let mapping: [MacApp: ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>] = try await MacApp
-        .refreshAllAndGetAliveWindowIds(frontmostAppBundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        .refreshAllAndGetAliveWindowIds(
+            frontmostAppBundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            onAppRefreshed: { app, windows in
+                guard let windows = windows.valueOrNilIfTimeout else { return }
+                try await garbageCollectClosedWindows { $0.macApp === app && windows[$0.windowId] == nil }
+            },
+        )
     let aliveWindowIds = mapping.values.compactMap(\.valueOrNilIfTimeout).flatMap(\.keys).toSet()
     let timedOutApps = mapping.filter { $0.value == .timeout }.keys.toSet()
 
@@ -188,11 +222,7 @@ private func layoutWorkspaces() async throws {
     }
 
     // to reduce flicker, first unhide visible workspaces, then hide invisible ones
-    for monitor in monitors {
-        let workspace = monitor.visibleWorkspace
-        workspace.allLeafWindowsRecursive.forEach { ($0 as! MacWindow).unhideFromCorner() } // todo as!
-        try await workspace.layoutWorkspace()
-    }
+    try await layoutVisibleWorkspaces()
     for workspace in Workspace.all where !workspace.isVisible {
 
         // hotfix: A concurrent refresh session may garbage collect the workspace while this loop is suspended
@@ -203,6 +233,15 @@ private func layoutWorkspaces() async throws {
         for window in workspace.allLeafWindowsRecursive {
             try await (window as! MacWindow).hideInCorner(corner) // todo as!
         }
+    }
+}
+
+@MainActor
+private func layoutVisibleWorkspaces() async throws {
+    for monitor in globalUnsortedMonitorInfos {
+        let workspace = monitor.visibleWorkspace
+        workspace.allLeafWindowsRecursive.forEach { ($0 as! MacWindow).unhideFromCorner() } // todo as!
+        try await workspace.layoutWorkspace()
     }
 }
 

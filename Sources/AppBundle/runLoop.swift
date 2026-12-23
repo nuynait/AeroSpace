@@ -1,5 +1,6 @@
 import Common
 import Foundation
+import os
 
 extension Thread {
     @discardableResult
@@ -20,23 +21,57 @@ extension Thread {
     ) async throws -> T { // todo try to convert to typed throws
         try checkCancellation(cm)
         let job = RunLoopJob(cm)
+        let oneShot = OneShotContinuation<T>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                // It's unsafe to implicitly cancel because cont.resume should be invoked exactly once
+                oneShot.arm(cont)
+                // It's unsafe to implicitly cancel because the continuation should be resumed exactly once
                 self.runInLoopAsync(job: job, autoCheckCancelled: false) { job in
                     do {
                         try job.checkCancellation()
-                        cont.resume(returning: try body(job))
+                        let value = try body(job)
+                        oneShot.take()?.resume(returning: value)
                     } catch {
                         if cm == .nonCancellable { die() }
-                        cont.resume(throwing: error)
+                        oneShot.take()?.resume(throwing: error)
                     }
                 }
             }
         } onCancel: {
             job.cancel()
+            // Don't wait for the thread. It may be blocked by an AX request to an unresponsive app
+            if cm == .cancellable { oneShot.cancel() }
         }
     }
+}
+
+/// Makes sure that the continuation is resumed exactly once: either by the job or by the cancellation, whichever is first
+private final class OneShotContinuation<T>: Sendable {
+    private enum State {
+        case notArmed
+        case armed(CheckedContinuation<T, any Error>)
+        case done
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: .notArmed)
+
+    func arm(_ cont: CheckedContinuation<T, any Error>) {
+        let isCancelledAlready = state.withLock { state in
+            if case .done = state { return true }
+            state = .armed(cont)
+            return false
+        }
+        if isCancelledAlready { cont.resume(throwing: CancellationError()) }
+    }
+
+    func take() -> CheckedContinuation<T, any Error>? {
+        state.withLock { state in
+            defer { state = .done }
+            return if case .armed(let cont) = state { cont } else { nil }
+        }
+    }
+
+    func cancel() { take()?.resume(throwing: CancellationError()) }
 }
 
 private final class RunLoopAction: NSObject, Sendable {

@@ -25,4 +25,8 @@
 // func _AXUIElementGetWindow(_ axUiElement: AXUIElement, _ id: inout CGWindowID) -> AXError
 AXError _AXUIElementGetWindow(AXUIElementRef element, uint32_t *identifier);
 
+// CGWindowListCreate is public, but it's unavailable in Swift. It's several times cheaper than CGWindowListCopyWindowInfo
+// Returns the number of on-screen windows. Writes at most 'capacity' window ids to the buffer
+CFIndex getOnScreenWindowIds(uint32_t *buffer, CFIndex capacity);
+
 #endif

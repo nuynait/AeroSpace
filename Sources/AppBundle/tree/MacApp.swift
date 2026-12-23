@@ -193,6 +193,13 @@ final class MacApp: AbstractApp {
         }
     }
 
+    /// The criterion is the same as in refreshAndGetAliveWindowIds
+    func isWindowClosed(_ windowId: OpaqueWindowId, _ cm: CancellationMode) async throws -> ResOrTimeout<Bool> {
+        try await withWindow(windowId, cm) { window, job in
+            window.containingNativeWindowId().map { $0 == nil }
+        } ?? .res(true)
+    }
+
     func getAxWindowsCount(_ cm: CancellationMode) async throws -> Int? {
         try await thread?.runInLoop(cm) { [axApp] job in
             axApp.threadGuarded.getIndividual(Ax.windowsAttr).valueOrNil()?.count
@@ -292,8 +299,10 @@ final class MacApp: AbstractApp {
         return try await AppBundle::getWindowLevel(forNativeId: nativeWindowId, cm)
     }
 
+    /// - Parameter onAppRefreshed: Called for every app as soon as the app responds. Unresponsive apps don't delay it
     @MainActor static func refreshAllAndGetAliveWindowIds(
         frontmostAppBundleId: String?,
+        onAppRefreshed: @MainActor (MacApp, ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>) async throws -> (),
     ) async throws -> [MacApp: ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>] {
         for app in MacApp.allAppsMap.values { // gc dead apps
             try checkCancellation(.cancellable)
@@ -302,7 +311,7 @@ final class MacApp: AbstractApp {
             }
         }
         return try await withThrowingTaskGroup(
-            of: (MainActorRef<MacApp>, ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>).self,
+            of: (MainActorRef<MacApp>, ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>)?.self,
             returning: [MacApp: ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>].self,
         ) { group in
             @MainActor func refreshTheApp(_ app: MacApp) {
@@ -313,8 +322,12 @@ final class MacApp: AbstractApp {
             // Register new apps
             for nsApp in NSWorkspace.shared.runningApplications {
                 try checkCancellation(.cancellable)
-                if nsApp.activationPolicy == .regular, let app = try await MacApp.getOrRegister(nsApp) {
-                    refreshTheApp(app)
+                if nsApp.activationPolicy == .regular {
+                    // Register inside the task because registration of an unresponsive app is slow
+                    group.addTask { @Sendable @MainActor in
+                        guard let app = try await MacApp.getOrRegister(nsApp) else { return nil }
+                        return (MainActorRef.init(app), try await app.refreshAndGetAliveWindowIds(frontmostAppBundleId: frontmostAppBundleId))
+                    }
                 }
             }
             for app in MacApp.allAppsMap.values {
@@ -327,8 +340,10 @@ final class MacApp: AbstractApp {
                 }
             }
             var result: [MacApp: ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>] = [:]
-            for try await (macAppRef, windowIds) in group {
+            for try await refreshed in group {
+                guard let (macAppRef, windowIds) = refreshed else { continue }
                 result[macAppRef.value] = windowIds
+                try await onAppRefreshed(macAppRef.value, windowIds)
             }
             return result
         }
